@@ -1,0 +1,76 @@
+--- /tmp/mf-vite-index.mjs.backup	2026-05-11 18:44:54
++++ infra/federation/node_modules/@module-federation/vite/lib/index.mjs	2026-05-13 16:41:18
+@@ -1748,6 +1748,16 @@
+ 	const importLine = command === "build" ? getRuntimeInitPromiseBootstrapCode() : useESM ? `${getRuntimeInitBootstrapCode()}
+     const { initPromise } = globalThis[globalKey];` : `const {initPromise} = require("${virtualRuntimeInitStatus.getImportId()}")`;
+ 	const awaitOrPlaceholder = useESM ? "await " : "/*mf top-level-await placeholder replacement mf*/";
++	// [PATCH] For rolldown builds, generate transparent re-export instead of async loadShare
++	if (isRolldown && command === "build" && shareItem.shareConfig.import !== false) {
++		const importSource = getPreBuildLibImportId(pkg);
++		const escapedSource = JSON.stringify(importSource);
++		loadShareCacheMap[pkg].writeSync(`
++	   /* __mf_sync_passthrough__ */
++	   export * from ${escapedSource};
++	 `, true);
++		return;
++	}
+ 	if (shareItem.shareConfig.import === false) {
+ 		const namedExports = useESM ? getPackageNamedExports(pkg) : [];
+ 		let exportLine;
+@@ -1997,11 +2007,19 @@
+   `;
+ }
+ const hostAutoInitModule = new VirtualModule("hostAutoInit", "__H_A_I__");
+-function writeHostAutoInit(remoteEntryId = REMOTE_ENTRY_ID) {
+-	hostAutoInitModule.writeSync(`
++function writeHostAutoInit(remoteEntryId = REMOTE_ENTRY_ID, command = "serve") {
++	if (command === "build") {
++		// [PATCH] Fire-and-forget for prod builds to prevent async module boundary propagation
++		hostAutoInitModule.writeSync(`
++    import("${remoteEntryId}").then(m => m.init()).catch(e => console.warn('[Module Federation] Host init failed:', e));
++    `);
++	} else {
++		// Original await pattern for dev mode (works fine with Vite dev server)
++		hostAutoInitModule.writeSync(`
+     const remoteEntry = await import("${remoteEntryId}");
+     await remoteEntry.init();
+     `);
++	}
+ }
+ function getHostAutoInitImportId() {
+ 	return hostAutoInitModule.getImportId();
+@@ -2013,7 +2031,7 @@
+ //#region src/virtualModules/index.ts
+ function initVirtualModules(command, remoteEntryId) {
+ 	writeLocalSharedImportMap();
+-	writeHostAutoInit(remoteEntryId);
++	writeHostAutoInit(remoteEntryId, command);
+ 	writeRuntimeInitStatus(command);
+ }
+ //#endregion
+@@ -2774,6 +2792,14 @@
+ 						if (useDirectReactImport && source === "react") return;
+ 						if (importer && importer.includes("localSharedImportMap")) return;
+ 						if (key.endsWith("/") && source !== key.slice(0, -1)) return;
++						// [PATCH] For rolldown builds, skip loadShare redirect — resolve packages normally
++						// to prevent duplicate Angular instances in separate loadShare chunks
++						if (isRolldown && command === "build" && shared[key].shareConfig.import !== false) {
++							if (shared[key].shareConfig.import !== false) writePreBuildLibPath(source, shared[key]);
++							addUsedShares(source);
++							writeLocalSharedImportMap();
++							return;
++						}
+ 						const loadSharePath = getLoadShareModulePath(source, isRolldown, command);
+ 						writeLoadShareModule(source, shared[key], command, isRolldown);
+ 						if (shared[key].shareConfig.import !== false) writePreBuildLibPath(source, shared[key]);
+@@ -3649,6 +3675,10 @@
+ 				if (id.startsWith("\0")) return;
+ 				if (id.includes("__loadShare__") || id.includes("__loadRemote__")) {
+ 					let code = readFileSync(id, "utf-8");
++					// [PATCH] Skip stripping for sync passthrough modules
++					if (code.includes("__mf_sync_passthrough__")) {
++						return { code };
++					}
+ 					code = code.replace(/import\s+["'][^"']*__prebuild__[^"']*["']\s*;?/g, "");
+ 					code = code.replace(/export\s+\*\s+from\s+["'][^"']*__prebuild__[^"']*["']\s*;?/g, "");
+ 					/**

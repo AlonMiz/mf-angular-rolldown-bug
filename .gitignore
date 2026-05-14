@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.vite/
+.angular/
+.__mf__temp/
+*.tsbuildinfo
